@@ -10,6 +10,7 @@ class FFmpegManager : public QObject {
     Q_OBJECT
 public:
     explicit FFmpegManager(QObject *parent = nullptr);
+    ~FFmpegManager() override;
 
     bool checkFFmpegAvailability();
     [[nodiscard]] QString getFFmpegPath() const;

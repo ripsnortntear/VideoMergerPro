@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QStandardPaths>
 #include <QDir>
+#include <QFileInfo>
 #include <QProcess>
 #include <QCoreApplication>
 
@@ -11,7 +12,30 @@ UpdateChecker::UpdateChecker(QString currentVersion, QObject *parent)
     : QObject(parent)
     , m_currentVersion(std::move(currentVersion)) {}
 
+UpdateChecker::~UpdateChecker() {
+    if (m_reply) {
+        m_reply->disconnect(this);
+        if (m_reply->isRunning()) {
+            m_reply->abort();
+        }
+        m_reply->deleteLater();
+        m_reply = nullptr;
+    }
+    if (m_installerFile.isOpen()) {
+        m_installerFile.close();
+    }
+}
+
 void UpdateChecker::checkForUpdates(bool manual) {
+    if (m_reply) {
+        m_reply->disconnect(this);
+        if (m_reply->isRunning()) {
+            m_reply->abort();
+        }
+        m_reply->deleteLater();
+        m_reply = nullptr;
+    }
+
     m_manualCheck = manual;
     QUrl url(QString("https://api.github.com/repos/%1/releases/latest").arg(m_repoPath));
     QNetworkRequest request(url);
@@ -46,8 +70,14 @@ bool UpdateChecker::isNewerVersion(const QString &latestTag, const QString &curr
 void UpdateChecker::onCheckFinished() {
     if (!m_reply) return;
 
-    if (m_reply->error() == QNetworkReply::NoError) {
-        QByteArray data = m_reply->readAll();
+    // Detach m_reply before emitting signals so synchronous slots that start a
+    // download do not have their new m_reply deleted when this function returns.
+    QNetworkReply *reply = m_reply;
+    m_reply = nullptr;
+    reply->deleteLater();
+
+    if (reply->error() == QNetworkReply::NoError) {
+        QByteArray data = reply->readAll();
         QJsonDocument doc = QJsonDocument::fromJson(data);
         if (doc.isObject()) {
             QJsonObject obj = doc.object();
@@ -74,50 +104,59 @@ void UpdateChecker::onCheckFinished() {
             emit checkFailed("Malformed response from GitHub API.");
         }
     } else if (m_manualCheck) {
-        emit checkFailed(m_reply->errorString());
+        emit checkFailed(reply->errorString());
     }
-
-    m_reply->deleteLater();
-    m_reply = nullptr;
 }
 
 void UpdateChecker::downloadAndInstallUpdate(const QString &downloadUrl, const QString &fileName) {
+    QUrl url(downloadUrl);
+    if (!url.isValid() || url.scheme().compare("https", Qt::CaseInsensitive) != 0) {
+        emit downloadFinished(false, "Refusing to download update from non-HTTPS URL.");
+        return;
+    }
+
+    // Sanitize filename to prevent path traversal from untrusted release tags.
+    QString safeName = QFileInfo(fileName).fileName();
+    safeName.replace('/', '_').replace('\\', '_');
+    if (safeName.isEmpty()) {
+        safeName = "VideoMergerPro_Setup.exe";
+    }
+
+    if (m_installerFile.isOpen()) {
+        m_installerFile.close();
+    }
+
     QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-    m_installerFile.setFileName(tempDir + "/" + fileName);
+    m_installerFile.setFileName(tempDir + "/" + safeName);
 
     if (!m_installerFile.open(QIODevice::WriteOnly)) {
         emit downloadFinished(false, "Could not open temporary installer path: " + m_installerFile.errorString());
         return;
     }
 
-    QUrl url(downloadUrl);
     QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::UserAgentHeader, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VideoMergerPro-Updater");
-    // Ensure Qt follows redirects across domains (GitHub -> AWS S3)
+    request.setHeader(QNetworkRequest::UserAgentHeader, "VideoMergerPro-Updater");
+    // Ensure Qt follows redirects across domains (GitHub -> AWS S3) over HTTPS only
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
     if (m_reply) {
+        m_reply->disconnect(this);
+        if (m_reply->isRunning()) {
+            m_reply->abort();
+        }
         m_reply->deleteLater();
         m_reply = nullptr;
     }
 
     m_reply = m_netManager.get(request);
 
-    // Forward SSL and network error diagnostics
-    connect(m_reply, &QNetworkReply::sslErrors, this, [this](const QList<QSslError> &errors) {
-        m_reply->ignoreSslErrors(); // Ignore common Windows trust chain quirks if needed
-    });
-
-    connect(m_reply, &QNetworkReply::errorOccurred, this, [this](QNetworkReply::NetworkError code) {
-        if (m_reply) {
-            emit downloadFinished(false, QString("Network error (%1): %2").arg(code).arg(m_reply->errorString()));
-        }
-    });
-
     connect(m_reply, &QNetworkReply::downloadProgress, this, &UpdateChecker::onDownloadProgress);
     connect(m_reply, &QNetworkReply::readyRead, this, [this]() {
         if (m_reply && m_installerFile.isOpen()) {
-            m_installerFile.write(m_reply->readAll());
+            QByteArray chunk = m_reply->readAll();
+            if (m_installerFile.write(chunk) != chunk.size()) {
+                m_reply->abort();
+            }
         }
     });
     connect(m_reply, &QNetworkReply::finished, this, &UpdateChecker::onDownloadFinished);

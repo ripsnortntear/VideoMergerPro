@@ -10,6 +10,7 @@ class UpdateChecker : public QObject {
     Q_OBJECT
 public:
     explicit UpdateChecker(QString currentVersion, QObject *parent = nullptr);
+    ~UpdateChecker() override;
 
     void checkForUpdates(bool manual = false);
     void downloadAndInstallUpdate(const QString &downloadUrl, const QString &fileName);

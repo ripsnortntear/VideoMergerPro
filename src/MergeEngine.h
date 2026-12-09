@@ -34,6 +34,8 @@ private:
     QString m_ffprobePath;
     QStringList m_inputFiles;
     QString m_outputFile;
+    QString m_concatListPath;
+    QString m_lastErrorOutput;
     Preset m_preset{Preset::Fast};
 
     QProcess *m_process{nullptr};

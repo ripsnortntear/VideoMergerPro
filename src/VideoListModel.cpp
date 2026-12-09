@@ -4,6 +4,7 @@
 #include <QDataStream>
 #include <QIODevice>
 #include <QDirIterator>
+#include <QSet>
 
 VideoListModel::VideoListModel(QObject *parent)
     : QAbstractListModel(parent) {}
@@ -72,10 +73,10 @@ bool VideoListModel::dropMimeData(const QMimeData *data, Qt::DropAction action, 
     QByteArray encoded = data->data("application/x-videolist-internal");
     QDataStream stream(&encoded, QIODevice::ReadOnly);
 
-    int sourceRow;
+    int sourceRow = -1;
     stream >> sourceRow;
 
-    if (sourceRow < 0 || sourceRow >= m_items.size()) return false;
+    if (stream.status() != QDataStream::Ok || sourceRow < 0 || sourceRow >= m_items.size()) return false;
 
     int destRow = row;
     if (destRow < 0) {
@@ -97,7 +98,13 @@ bool VideoListModel::dropMimeData(const QMimeData *data, Qt::DropAction action, 
 }
 
 void VideoListModel::addFiles(const QStringList &files) {
-    const QStringList validExts = {"mp4", "mkv", "avi", "mov", "ts", "flv", "webm", "wmv", "m4v"};
+    static const QSet<QString> validExts = {"mp4", "mkv", "avi", "mov", "ts", "flv", "webm", "wmv", "m4v"};
+    QSet<QString> seenPaths;
+    seenPaths.reserve(m_items.size() + files.size());
+    for (const auto &existing : m_items) {
+        seenPaths.insert(existing.filePath.toLower());
+    }
+
     QList<VideoItem> toAdd;
 
     auto tryAddFile = [&](const QFileInfo &fi) {
@@ -105,22 +112,11 @@ void VideoListModel::addFiles(const QStringList &files) {
             return;
         }
 
-        bool duplicate = false;
-        for (const auto &existing : m_items) {
-            if (existing.filePath.compare(fi.absoluteFilePath(), Qt::CaseInsensitive) == 0) {
-                duplicate = true;
-                break;
-            }
-        }
-        for (const auto &pending : toAdd) {
-            if (pending.filePath.compare(fi.absoluteFilePath(), Qt::CaseInsensitive) == 0) {
-                duplicate = true;
-                break;
-            }
-        }
-
-        if (!duplicate) {
-            toAdd.append(VideoItem{fi.absoluteFilePath(), fi.fileName(), fi.size()});
+        const QString absPath = fi.absoluteFilePath();
+        const QString key = absPath.toLower();
+        if (!seenPaths.contains(key)) {
+            seenPaths.insert(key);
+            toAdd.append(VideoItem{absPath, fi.fileName(), fi.size()});
         }
     };
 

@@ -8,6 +8,20 @@
 FFmpegManager::FFmpegManager(QObject *parent)
     : QObject(parent) {}
 
+FFmpegManager::~FFmpegManager() {
+    if (m_reply) {
+        m_reply->disconnect(this);
+        if (m_reply->isRunning()) {
+            m_reply->abort();
+        }
+        m_reply->deleteLater();
+        m_reply = nullptr;
+    }
+    if (m_tempFile.isOpen()) {
+        m_tempFile.close();
+    }
+}
+
 bool FFmpegManager::checkFFmpegAvailability() {
     // 1. Look adjacent to running executable
     QString localDir = QCoreApplication::applicationDirPath();
@@ -53,9 +67,16 @@ QString FFmpegManager::getFFprobePath() const {
 }
 
 void FFmpegManager::downloadAndSetupFFmpeg() {
+    if (m_reply && m_reply->isRunning()) {
+        return;
+    }
+
     QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(appData);
 
+    if (m_tempFile.isOpen()) {
+        m_tempFile.close();
+    }
     QString tempZip = appData + "/ffmpeg_setup.zip";
     m_tempFile.setFileName(tempZip);
 
@@ -73,8 +94,11 @@ void FFmpegManager::downloadAndSetupFFmpeg() {
 
     connect(m_reply, &QNetworkReply::downloadProgress, this, &FFmpegManager::onDownloadProgress);
     connect(m_reply, &QNetworkReply::readyRead, this, [this]() {
-        if (m_reply) {
-            m_tempFile.write(m_reply->readAll());
+        if (m_reply && m_tempFile.isOpen()) {
+            QByteArray chunk = m_reply->readAll();
+            if (m_tempFile.write(chunk) != chunk.size()) {
+                m_reply->abort();
+            }
         }
     });
     connect(m_reply, &QNetworkReply::finished, this, &FFmpegManager::onDownloadFinished);
@@ -111,10 +135,13 @@ void FFmpegManager::onDownloadFinished() {
 
     QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QString extractDir = appData + "/ffmpeg_temp";
+    // Remove any leftover staging directory from a previous failed attempt.
+    QDir(extractDir).removeRecursively();
     QDir().mkpath(extractDir);
 
     if (!extractZip(m_tempFile.fileName(), extractDir)) {
         m_tempFile.remove();
+        QDir(extractDir).removeRecursively();
         emit downloadFinished(false, "Failed to extract FFmpeg archive.");
         return;
     }
@@ -124,6 +151,7 @@ void FFmpegManager::onDownloadFinished() {
     QDir dir(extractDir);
     QStringList subdirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     if (subdirs.isEmpty()) {
+        QDir(extractDir).removeRecursively();
         emit downloadFinished(false, "Invalid directory layout in FFmpeg archive.");
         return;
     }
@@ -133,6 +161,7 @@ void FFmpegManager::onDownloadFinished() {
 
     QString unpackedRoot = extractDir + "/" + subdirs.first();
     if (!QDir().rename(unpackedRoot, targetDir)) {
+        QDir(extractDir).removeRecursively();
         emit downloadFinished(false, "Could not move FFmpeg to target location.");
         return;
     }
@@ -152,6 +181,10 @@ bool FFmpegManager::extractZip(const QString &zipPath, const QString &destDir) {
     if (!tar.waitForStarted(3000)) {
         return false;
     }
-    tar.waitForFinished(-1);
+    if (!tar.waitForFinished(120000)) {
+        tar.kill();
+        tar.waitForFinished(3000);
+        return false;
+    }
     return (tar.exitStatus() == QProcess::NormalExit && tar.exitCode() == 0);
 }

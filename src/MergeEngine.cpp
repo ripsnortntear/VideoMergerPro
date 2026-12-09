@@ -2,6 +2,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QTextStream>
 #include <QRegularExpression>
 
@@ -33,6 +34,10 @@ void MergeEngine::cancel() {
         m_process->kill();
         m_process->waitForFinished(3000);
     }
+    if (!m_concatListPath.isEmpty()) {
+        QFile::remove(m_concatListPath);
+        m_concatListPath.clear();
+    }
 }
 
 void MergeEngine::runProbeStep() {
@@ -60,12 +65,22 @@ void MergeEngine::executeStreamCopy() {
 
     emit statusUpdated("Attempting lossless stream-copy merge...");
 
-    QString listFilePath = QDir::tempPath() + "/concat_list.txt";
-    QFile listFile(listFilePath);
-    if (!listFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    if (!m_concatListPath.isEmpty()) {
+        QFile::remove(m_concatListPath);
+        m_concatListPath.clear();
+    }
+
+    // Use a unique temporary file instead of a fixed shared path to avoid races
+    // between concurrent instances and ensure cleanup on cancel/destruction.
+    QTemporaryFile listFile(QDir::tempPath() + "/videomerger_concat_XXXXXX.txt");
+    listFile.setAutoRemove(false);
+    if (!listFile.open()) {
         executeTranscode();
         return;
     }
+
+    QString listFilePath = listFile.fileName();
+    m_concatListPath = listFilePath;
 
     QTextStream out(&listFile);
     for (const auto &f : m_inputFiles) {
@@ -75,7 +90,15 @@ void MergeEngine::executeStreamCopy() {
     }
     listFile.close();
 
-    if (m_process) m_process->deleteLater();
+    if (m_process) {
+        m_process->disconnect(this);
+        if (m_process->state() != QProcess::NotRunning) {
+            m_process->kill();
+            m_process->waitForFinished(3000);
+        }
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
     m_process = new QProcess(this);
 
     QStringList args = {
@@ -88,9 +111,18 @@ void MergeEngine::executeStreamCopy() {
         m_outputFile
     };
 
+    connect(m_process, &QProcess::errorOccurred, this, [this, listFilePath](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart && !m_cancelled) {
+            QFile::remove(listFilePath);
+            if (m_concatListPath == listFilePath) m_concatListPath.clear();
+            emit mergeFinished(false, "Failed to start FFmpeg process. Check FFmpeg installation.");
+        }
+    });
+
     connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this, listFilePath](int exitCode, QProcess::ExitStatus exitStatus) {
         QFile::remove(listFilePath);
+        if (m_concatListPath == listFilePath) m_concatListPath.clear();
 
         if (m_cancelled) {
             emit mergeFinished(false, "Merge aborted by user.");
@@ -112,7 +144,16 @@ void MergeEngine::executeStreamCopy() {
 void MergeEngine::executeTranscode() {
     if (m_cancelled) return;
 
-    if (m_process) m_process->deleteLater();
+    m_lastErrorOutput.clear();
+    if (m_process) {
+        m_process->disconnect(this);
+        if (m_process->state() != QProcess::NotRunning) {
+            m_process->kill();
+            m_process->waitForFinished(3000);
+        }
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
     m_process = new QProcess(this);
 
     QString crfVal = "23";
@@ -161,8 +202,24 @@ void MergeEngine::executeTranscode() {
          << m_outputFile;
 
     connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
-        while (m_process && m_process->canReadLine()) {
-            parseProgress(QString::fromUtf8(m_process->readLine()));
+        if (!m_process) return;
+        QString chunk = QString::fromUtf8(m_process->readAllStandardError());
+        m_lastErrorOutput.append(chunk);
+        if (m_lastErrorOutput.size() > 2000) {
+            m_lastErrorOutput = m_lastErrorOutput.right(2000);
+        }
+
+        // FFmpeg emits CR-delimited progress lines; split on both \r and \n.
+        static const QRegularExpression lineSep(R"([\r\n]+)");
+        const QStringList lines = chunk.split(lineSep, Qt::SkipEmptyParts);
+        for (const QString &line : lines) {
+            parseProgress(line);
+        }
+    });
+
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart && !m_cancelled) {
+            emit mergeFinished(false, "Failed to start FFmpeg process. Check FFmpeg installation.");
         }
     });
 
@@ -177,7 +234,12 @@ void MergeEngine::executeTranscode() {
             emit progressUpdated(100);
             emit mergeFinished(true, QString());
         } else {
-            emit mergeFinished(false, "Transcode failed. Exit code: " + QString::number(exitCode));
+            if (m_process) {
+                m_lastErrorOutput.append(QString::fromUtf8(m_process->readAllStandardError()));
+            }
+            emit mergeFinished(false, QString("Transcode failed (exit code %1):\n%2")
+                                          .arg(exitCode)
+                                          .arg(m_lastErrorOutput.right(400)));
         }
     });
 
