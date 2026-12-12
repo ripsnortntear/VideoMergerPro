@@ -1,6 +1,6 @@
 [package]
 name = "video-merger-pro"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "A fast, native Rust desktop application that merges and converts video files with smart stream copying, embedded previewing, and automated FFmpeg bootstrapping."
 license = "GPL-3.0-only"

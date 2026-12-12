@@ -56,7 +56,10 @@ impl VideoList {
         let mut seen: HashSet<String> = self
             .items
             .iter()
-            .map(|item| normalize_key(&item.file_path))
+            .map(|item| {
+                let c = fs::canonicalize(&item.file_path).unwrap_or_else(|_| item.file_path.clone());
+                normalize_key(&strip_verbatim_prefix(c))
+            })
             .collect();
 
         let mut added = 0;
@@ -103,13 +106,18 @@ impl VideoList {
             return false;
         }
 
-        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        // Strip Windows verbatim prefix (\\?\) if canonicalize added it, so FFmpeg & display stay clean
-        let clean_abs = strip_verbatim_prefix(abs);
-        let key = normalize_key(&clean_abs);
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = normalize_key(&strip_verbatim_prefix(canonical.clone()));
         if !seen.insert(key) {
             return false;
         }
+
+        // Preserve user's absolute path (e.g. mapped drive Z:\...) while stripping any \\?\ or \\?\UNC\ prefix.
+        let clean_abs = if path.is_absolute() {
+            strip_verbatim_prefix(path.to_path_buf())
+        } else {
+            strip_verbatim_prefix(canonical)
+        };
 
         let file_name = clean_abs
             .file_name()
@@ -153,12 +161,15 @@ fn normalize_key(path: &Path) -> String {
 }
 
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
-        }
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(unc) = s.strip_prefix(r"\\?\unc\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
     }
     path
 }
@@ -203,5 +214,21 @@ mod tests {
     fn formats_sizes() {
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn strips_windows_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\192.168.0.43\storage\clip.mkv")),
+            PathBuf::from(r"\\192.168.0.43\storage\clip.mkv")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Videos\clip.mp4")),
+            PathBuf::from(r"C:\Videos\clip.mp4")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"Z:\downloads\clip.mkv")),
+            PathBuf::from(r"Z:\downloads\clip.mkv")
+        );
     }
 }
